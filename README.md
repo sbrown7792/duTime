@@ -561,6 +561,29 @@ Moving a root *down* — mounting something over it — is recorded normally,
 since its contents genuinely changed. So is a healthy NAS coming back under a
 new mount id or a different source spelling.
 
+**If a missing mount was already recorded** — by a version before 0.5.15 —
+the history has a scan where the root collapsed to nearly nothing, and every
+file came back afterwards as a new path. `dutime repair-gap` undoes it: it
+rejoins every file to the history it had before, replaces the gap with the
+real change across it, and marks the bad scans `aborted`. Find the bad scan in
+`dutime scans` (the one whose size collapsed), stop the service, and dry-run
+it first:
+
+```console
+$ sudo systemctl stop dutime
+$ sudo -u dutime dutime --db /var/lib/dutime/dutime.db repair-gap /media/NASmedia 2341
+rejoined             62118 path(s) reunited with their history
+verified             3 scan(s): totals match what the walks measured
+dry run: nothing was written. Add --apply to repair.
+$ sudo -u dutime dutime --db /var/lib/dutime/dutime.db repair-gap /media/NASmedia 2341 --apply
+$ sudo systemctl start dutime
+```
+
+Run it as the user the service runs as, so the database keeps its owner. Before
+committing, the repaired history is checked against the totals the walks
+actually measured, by two independent reconstructions; any disagreement rolls
+the whole repair back.
+
 **If you remove a mount for good** and keep tracking the directory beneath,
 duTime will keep refusing it. Record the change once with
 `accept_mount_change = true` on that `[[root]]` (or `dutime scan

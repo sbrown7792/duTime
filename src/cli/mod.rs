@@ -192,6 +192,28 @@ pub enum Cmd {
         #[arg(long)]
         no_network: bool,
     },
+
+    /// Undo scans that recorded a root as emptied because its storage was
+    /// missing — a NAS not yet mounted at boot, on a version before 0.5.15.
+    ///
+    /// Rejoins every file to the history it had before the gap, replaces the
+    /// gap with the real change across it, and marks the gap's scans aborted.
+    /// Verified against what the walks measured before anything is committed.
+    /// A dry run unless --apply is given. Stop the service first: the repair
+    /// needs the database to itself.
+    RepairGap {
+        /// The root, as configured.
+        root: PathBuf,
+        /// The first scan that saw the storage missing. `dutime scans` shows
+        /// it: the one whose size collapsed.
+        first_bad: i64,
+        /// The last such scan, if there were several in a row.
+        last_bad: Option<i64>,
+        /// Write the repair. Without this it is worked out, verified, and
+        /// rolled back.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 fn parse_duration_arg(s: &str) -> Result<u64, String> {
@@ -339,6 +361,9 @@ pub fn run(cli: Cli) -> Result<()> {
             r
         }
         Cmd::Token { write, force } => cmd_token(write.as_deref(), force),
+        Cmd::RepairGap { root, first_bad, last_bad, apply } => {
+            cmd_repair_gap(&db_path, &fmt, &root, first_bad, last_bad.unwrap_or(first_bad), apply)
+        }
         Cmd::Doctor { config, no_network } => {
             // A config that names a database and a doctor that checks a
             // different one is worse than no check: it reports health for a
@@ -549,7 +574,7 @@ fn cmd_scans(db_path: &Path, fmt: &Fmt, limit: i64) -> Result<()> {
     let store = Store::open(db_path)?;
     let mut st = store.conn.prepare(
         "SELECT s.scan_id, s.started_at, s.duration_ms, s.n_events, s.incl_bytes,
-                s.incl_blocks, s.n_dirs, s.n_files, r.path
+                s.incl_blocks, s.n_dirs, s.n_files, r.path, s.status
          FROM scan s JOIN root r ON r.root_id = s.root_id
          ORDER BY s.scan_id DESC LIMIT ?1",
     )?;
@@ -564,6 +589,7 @@ fn cmd_scans(db_path: &Path, fmt: &Fmt, limit: i64) -> Result<()> {
             r.get::<_, i64>(6)?,
             r.get::<_, i64>(7)?,
             r.get::<_, Vec<u8>>(8)?,
+            r.get::<_, String>(9)?,
         ))
     })?;
     println!(
@@ -571,11 +597,18 @@ fn cmd_scans(db_path: &Path, fmt: &Fmt, limit: i64) -> Result<()> {
         "scan", "when", "events", "walk", "size", "root"
     );
     for row in rows {
-        let (id, at, ms, ev, b, k, _d, _f, rp) = row?;
+        let (id, at, ms, ev, b, k, _d, _f, rp, status) = row?;
         use std::os::unix::ffi::OsStringExt;
         let rp = std::path::PathBuf::from(std::ffi::OsString::from_vec(rp));
+        // Every other view hides scans that are not usable; this one lists
+        // them, so it has to say which they are or a retired scan reads as a
+        // real drop to zero.
+        let note = match status.as_str() {
+            "ok" => String::new(),
+            other => format!("  [{other}]"),
+        };
         println!(
-            "{id:>5}  {:<20} {ev:>8} {:>7.2}s {:>12}  {}",
+            "{id:>5}  {:<20} {ev:>8} {:>7.2}s {:>12}  {}{note}",
             fmt_time(at),
             ms as f64 / 1000.0,
             fmt.size(fmt.pick(b, k)),
@@ -731,6 +764,65 @@ fn cmd_doctor(db_path: &Path, cfg: &crate::config::Config, network: bool) -> Res
     } else {
         anyhow::bail!("{problems} problem(s) found")
     }
+}
+
+fn cmd_repair_gap(
+    db_path: &Path,
+    fmt: &Fmt,
+    root: &Path,
+    first_bad: i64,
+    last_bad: i64,
+    apply: bool,
+) -> Result<()> {
+    let store = Store::open(db_path)?;
+    // Matched by the path as recorded, not by canonicalizing it now: the
+    // storage may be the very thing that is missing.
+    let want = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root_id = store
+        .roots()?
+        .into_iter()
+        .find(|(_, p)| *p == want || p == root)
+        .map(|(id, _)| id)
+        .with_context(|| format!("{} is not a root in {}", root.display(), db_path.display()))?;
+
+    let t0 = std::time::Instant::now();
+    let r = crate::store::repair::repair_gap(&store, root_id, first_bad, last_bad, apply)?;
+    let when = |s: i64| -> String {
+        store
+            .conn
+            .query_row("SELECT started_at FROM scan WHERE scan_id = ?1", [s], |r| r.get::<_, i64>(0))
+            .map(fmt_time)
+            .unwrap_or_default()
+    };
+
+    println!("{:<20} {}", "root", want.display());
+    println!("{:<20} scan {} at {} — {}", "last good before", r.before.0, when(r.before.0), fmt.size(r.before.1));
+    for (s, b) in &r.retired {
+        println!("{:<20} scan {s} at {} — {} (the empty directory)", "retired", when(*s), fmt.size(*b));
+    }
+    println!("{:<20} scan {} at {} — {}", "first good after", r.good.0, when(r.good.0), fmt.size(r.good.1));
+    println!("{:<20} {} path(s) reunited with their history", "rejoined", r.rejoined);
+    println!("{:<20} {} path(s) genuinely new across the gap", "new", r.new_at_good);
+    println!(
+        "{:<20} {} path(s) genuinely deleted across the gap ({} event(s))",
+        "gone", r.gone_at_good, r.gone_tops
+    );
+    if r.gap_only > 0 {
+        println!("{:<20} {} path(s) that only existed on the bare directory", "dropped", r.gap_only);
+    }
+    println!("{:<20} {} removed, {} written", "events", r.events_removed, r.events_written);
+    println!(
+        "{:<20} {} scan(s): totals match what the walks measured",
+        "verified",
+        r.verified.len()
+    );
+    println!("{:<20} {:.1}s", "took", t0.elapsed().as_secs_f64());
+    if r.applied {
+        println!("\nrepaired. Run `dutime doctor` to double-check, then start the service.");
+    } else {
+        println!("\ndry run: nothing was written. Add --apply to repair.");
+    }
+    Ok(())
 }
 
 /// Find the root and path_id for an absolute filesystem path.

@@ -11,6 +11,7 @@
 pub mod ballast;
 pub mod commit;
 pub mod query;
+pub mod repair;
 pub mod snapshot;
 
 use crate::model::{Kind, PathId, RootId, ScanId};
