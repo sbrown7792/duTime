@@ -74,6 +74,12 @@ pub enum Cmd {
         /// Walk and report, but write nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Record the scan even if the root's mount looks missing — not on
+        /// the filesystem /etc/fstab or the previous scan says it should be.
+        /// Only for a mount removed for good: otherwise this records
+        /// everything that should be there as deleted.
+        #[arg(long)]
+        accept_mount_change: bool,
     },
 
     /// Size of a path, optionally as it was at some past moment.
@@ -265,8 +271,11 @@ pub fn run(cli: Cli) -> Result<()> {
     };
 
     match cli.cmd {
-        Cmd::Scan { path, min_file, threads, exclude, cross_filesystem, dry_run } => {
-            cmd_scan(&db_path, &fmt, path, min_file, threads, exclude, cross_filesystem, dry_run)
+        Cmd::Scan { path, min_file, threads, exclude, cross_filesystem, dry_run, accept_mount_change } => {
+            cmd_scan(
+                &db_path, &fmt, path, min_file, threads, exclude, cross_filesystem, dry_run,
+                accept_mount_change,
+            )
         }
         Cmd::Du { path, at } => cmd_du(&db_path, &fmt, &path, &at),
         Cmd::Top { since, under, mode, limit, losers, no_collapse } => cmd_top(
@@ -351,11 +360,13 @@ fn cmd_scan(
     exclude: Vec<String>,
     cross_filesystem: bool,
     dry_run: bool,
+    accept_mount_change: bool,
 ) -> Result<()> {
     let mut opts = ScanOptions::new(&path);
     opts.track_file_min_bytes = min_file;
     opts.exclude = exclude;
     opts.one_filesystem = !cross_filesystem;
+    opts.accept_mount_change = accept_mount_change;
     if let Some(t) = threads {
         opts.threads = t;
     }
@@ -409,7 +420,7 @@ fn cmd_scan(
         &r.stats,
         started_at,
         walk_ms,
-        &CommitOptions::default(),
+        &CommitOptions { accept_mount_change, ..CommitOptions::default() },
     )?;
     println!(
         "{:<18} scan {} — {} event(s), {} new, {} gone, {} keyframe(s) in {:.3}s",

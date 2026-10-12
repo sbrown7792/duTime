@@ -49,7 +49,7 @@ fn fixture() -> (Arc<AppState>, tempfile::TempDir, i64, i64) {
         let id = store.ensure_root(&root).unwrap();
         commit_scan(
             &mut store, id, &root, &r.tree, &roll, &r.stats, clock, 10,
-            &CommitOptions { checkpoint_every_scans: 4, checkpoint_min_bytes: 0 },
+            &CommitOptions { checkpoint_every_scans: 4, checkpoint_min_bytes: 0, ..Default::default() },
         )
         .unwrap();
         ids.push(id);

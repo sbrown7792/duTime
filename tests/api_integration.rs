@@ -67,7 +67,7 @@ impl Fixture {
         let root_id = self.store.ensure_root(&self.root).unwrap();
         commit_scan(
             &mut self.store, root_id, &self.root, &r.tree, &roll, &r.stats,
-            self.clock, 10, &CommitOptions { checkpoint_every_scans: 4, checkpoint_min_bytes: 0 },
+            self.clock, 10, &CommitOptions { checkpoint_every_scans: 4, checkpoint_min_bytes: 0, ..Default::default() },
         )
         .unwrap();
     }

@@ -60,7 +60,13 @@ CREATE TABLE IF NOT EXISTS scan (
   fs_free     INTEGER,
   fs_avail    INTEGER,
   status      TEXT    NOT NULL,           -- ok|partial|aborted|overrun|error
-  err         TEXT
+  err         TEXT,
+  -- The mount the root was on: where it is mounted, what kind, and what from.
+  -- The next scan compares against this to tell a missing NAS from a deleted
+  -- one (see scan::storage). NULL for scans from before schema v3.
+  mount_point  BLOB,
+  fstype       TEXT,
+  mount_source TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS scan_time ON scan(root_id, started_at);
 

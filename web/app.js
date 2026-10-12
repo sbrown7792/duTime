@@ -646,6 +646,15 @@ function scanNotices(o) {
       ${fmtSize(db.free_bytes)}${db.total_bytes ? ` free of ${fmtSize(db.total_bytes)}` : ' free'}. Below about
       ${fmtSize(Math.max(reserve, 16 << 20))} it stops being able to record scans at all.
     </div>`);
+  } else if (f.storage_missing_since) {
+    // Retried every minute, so a count would read "the last 2,880 scans
+    // failed" over a weekend outage. When it started is the useful fact.
+    out.push(`<div class="notice" role="status">
+      <strong>Not scanning since ${fmtTime(f.storage_missing_since)}: this root's storage
+      is missing.</strong> Nothing is recorded while it is gone, so the files on it are not
+      marked deleted. ${asOf} duTime checks every minute and resumes by itself.
+      <div class="detail">${escapeHtml(f.last_error || '')}</div>
+    </div>`);
   } else if (failing) {
     const n = f.consecutive_failures || 1;
     out.push(`<div class="notice critical" role="alert">
@@ -909,6 +918,12 @@ function diagRoot(r, now) {
     r.scans.failed ? `<span class="up">${fmtCount(r.scans.failed)} failed</span>` : null,
     r.scans.first_at && `since ${fmtTime(r.scans.first_at)}`,
     proc && proc.last_attempt_ms != null && `last attempt ${fmtMs(proc.last_attempt_ms)}`,
+    // What the next scan is checked against: a root that turns up on a
+    // different filesystem is refused rather than recorded as emptied.
+    r.storage && `on ${escapeHtml(r.storage.fstype || '?')}${
+      // Virtual filesystems name themselves as their source: "tmpfs tmpfs".
+      r.storage.source && r.storage.source !== 'none' && r.storage.source !== r.storage.fstype
+        ? ` ${escapeHtml(r.storage.source)}` : ''} at ${escapeHtml(r.storage.mount_point)}`,
   ].filter(Boolean).join(' · ');
 
   return `
@@ -918,10 +933,16 @@ function diagRoot(r, now) {
         <p class="sub">${state_}</p>
       </figcaption>
       <p class="sub">${facts}</p>
-      ${proc && proc.last_error
-        ? `<div class="notice" role="status"><strong>Last scan attempt failed.</strong>
-             <div class="detail">${escapeHtml(proc.last_error)}</div></div>`
-        : ''}
+      ${proc && proc.storage_missing_since
+        ? `<div class="notice" role="status"><strong>Not scanning since
+             ${fmtTime(proc.storage_missing_since)}: the root's storage is missing.</strong>
+             Nothing is being recorded, so the history is not marked deleted. Checking again
+             every minute.
+             <div class="detail">${escapeHtml(proc.last_error || '')}</div></div>`
+        : proc && proc.last_error
+          ? `<div class="notice" role="status"><strong>Last scan attempt failed.</strong>
+               <div class="detail">${escapeHtml(proc.last_error)}</div></div>`
+          : ''}
       <div class="listing diag"><table>
         <thead><tr>
           <th class="num">Scan</th><th>Started</th><th class="num">Took</th>

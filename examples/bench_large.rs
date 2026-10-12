@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<()> {
         let t1 = Instant::now();
         let c = commit_scan(
             &mut store, root_id, root_path, &tree, &roll, &stats, clock, 900_000,
-            &CommitOptions { checkpoint_every_scans: 24, checkpoint_min_bytes: 1 << 20 },
+            &CommitOptions { checkpoint_every_scans: 24, checkpoint_min_bytes: 1 << 20, ..Default::default() },
         )?;
         println!(
             "scan {:<2} {:>9} entities  build {:>6.2}s  commit {:>6.2}s  {:>8} events",

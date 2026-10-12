@@ -65,6 +65,10 @@ pub struct MountEntry {
     pub root: PathBuf,
     pub mount_point: PathBuf,
     pub fstype: String,
+    /// What is mounted: `/dev/sda1`, `//nas/media`, `nas:/export`. Kept for
+    /// messages — "cifs //nas/media at /media/NASmedia is missing" is
+    /// something to act on, a device number is not.
+    pub source: String,
 }
 
 impl MountEntry {
@@ -130,6 +134,7 @@ impl MountTable {
                 root: PathBuf::from(unescape(f[3])),
                 mount_point: PathBuf::from(unescape(f[4])),
                 fstype: unescape(f[sep + 1]),
+                source: f.get(sep + 2).map(|v| unescape(v)).unwrap_or_default(),
             });
         }
         Self { entries }
@@ -200,7 +205,7 @@ impl MountTable {
 }
 
 /// mountinfo octal-escapes space, tab, newline and backslash.
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     if !s.contains('\\') {
         return s.to_string();
     }

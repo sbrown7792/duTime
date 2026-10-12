@@ -10,6 +10,7 @@
 use crate::model::tree::{NodeIdx, Tree};
 use crate::model::{Entity, Kind, flags};
 use crate::scan::mounts::MountTable;
+use crate::scan::storage::{self, RootMount, StorageUnavailable};
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::HashMap;
@@ -66,6 +67,14 @@ pub struct ScanOptions {
     /// stop timeout and sent SIGKILL. Checked per entry, which is cheap
     /// beside the `statx` that follows it.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Record what is there even if the root's storage looks wrong — an
+    /// fstab mount that is not mounted, an automount that did not trigger.
+    ///
+    /// For the rare deliberate case: a mount removed for good, with the data
+    /// now living in the directory underneath. Never bypasses an unreadable
+    /// root or a filesystem that changed mid-walk; neither of those produces
+    /// a tree worth recording on purpose. See [`crate::scan::storage`].
+    pub accept_mount_change: bool,
 }
 
 impl ScanOptions {
@@ -78,6 +87,7 @@ impl ScanOptions {
             exclude_prefixes: Vec::new(),
             threads: default_threads(),
             cancel: None,
+            accept_mount_change: false,
         }
     }
 }
@@ -131,6 +141,10 @@ pub struct ScanStats {
     /// Recorded because it changes what an unreadable path *means*, and so
     /// what to do about one. See [`crate::scan::mounts::is_server_authorized`].
     pub root_fstype: Option<String>,
+    /// The mount the root was on for this walk, recorded with the scan so the
+    /// next one can tell whether the root is still on the same storage. See
+    /// [`crate::scan::storage`].
+    pub root_mount: Option<RootMount>,
 }
 
 /// Enough crossings to name the drive; not so many that a nest of mounts
@@ -167,11 +181,31 @@ pub fn scan(opts: &ScanOptions) -> anyhow::Result<ScanResult> {
         .canonicalize()
         .map_err(|e| anyhow::anyhow!("cannot access root {}: {e}", opts.root.display()))?;
     let root_meta = std::fs::symlink_metadata(&root)?;
-    let root_dev = root_meta.dev();
+
+    // Open the root before anything else. Two reasons. An unreadable root
+    // walks as an *empty* one, and recording that marks the whole tree
+    // deleted — measured, 18 MiB to 0 B and back on the next scan. And
+    // opening a directory is what triggers an automount, so the mount table
+    // read below sees the real filesystem rather than the placeholder.
+    if let Err(e) = std::fs::read_dir(&root) {
+        return Err(StorageUnavailable(format!(
+            "cannot read {}: {e}. An unreadable root is not an empty one, so nothing was recorded.",
+            root.display()
+        ))
+        .into());
+    }
+    // Re-stat after the open: if it triggered an automount, the device the
+    // walk must stay on is the one that just appeared, not the placeholder.
+    let root_dev = std::fs::symlink_metadata(&root).map(|m| m.dev()).unwrap_or(root_meta.dev());
 
     let mounts = MountTable::load();
-    let root_fstype =
-        mounts.as_ref().ok().and_then(|mt| mt.find_mount_for(&root)).map(|e| e.fstype.clone());
+    let root_mount = mounts.as_ref().ok().and_then(|mt| RootMount::of(mt, &root));
+    if let Some(now) = &root_mount
+        && !opts.accept_mount_change
+    {
+        storage::check_now(&root, now, &storage::system_fstab())?;
+    }
+    let root_fstype = root_mount.as_ref().map(|m| m.fstype.clone());
     let skip: std::collections::HashSet<PathBuf> = if opts.one_filesystem {
         mounts.as_ref().map(|mt| mt.skip_set(root_dev, &root)).unwrap_or_default()
     } else {
@@ -198,12 +232,42 @@ pub fn scan(opts: &ScanOptions) -> anyhow::Result<ScanResult> {
 
     let matcher = build_matcher(&root, &opts.exclude)?;
     let w = walk(&root, root_dev, opts, &skip, &matcher, &prefixes)?;
+
+    if !w.cancelled {
+        // The root passed the open above, but a NAS can stop answering
+        // between that and the walker's own read of it.
+        if w.root_unreadable {
+            return Err(StorageUnavailable(format!(
+                "the root {} became unreadable during the scan. An unreadable root is not an \
+                 empty one, so nothing was recorded.",
+                root.display()
+            ))
+            .into());
+        }
+        // Unmounted mid-walk, or mounted over: the entries are a mixture of
+        // two different trees, and no sum of them describes either.
+        let after = MountTable::load().ok().and_then(|mt| RootMount::of(&mt, &root));
+        if let (Some(a), Some(b)) = (&root_mount, &after)
+            && a.mount_id != b.mount_id
+        {
+            return Err(StorageUnavailable(format!(
+                "the filesystem under {} changed during the scan, from {} to {}, so the \
+                 results mix two different trees; nothing was recorded.",
+                root.display(),
+                a.describe(),
+                b.describe()
+            ))
+            .into());
+        }
+    }
+
     let mut out = assemble(&root, w.raw, opts, skip);
     out.stats.n_errors = w.n_errors;
     out.stats.unreadable = w.unreadable;
     out.stats.other_filesystems = w.other_filesystems;
     out.stats.cancelled = w.cancelled;
     out.stats.root_fstype = root_fstype;
+    out.stats.root_mount = root_mount;
     Ok(out)
 }
 
@@ -220,6 +284,8 @@ struct WalkOutput {
     n_errors: i64,
     /// Paths that could not be read; their contents are missing from `raw`.
     unreadable: Vec<PathBuf>,
+    /// The root itself was among them, so `raw` describes nothing at all.
+    root_unreadable: bool,
     /// Mount points on another device, not descended into.
     other_filesystems: Vec<PathBuf>,
 }
@@ -286,6 +352,7 @@ fn walk(
     let n_errors = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
     let unreadable = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
     let other_fs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let root_failed = std::sync::Arc::new(AtomicBool::new(false));
     {
         let root = root.to_path_buf();
         wb.build_parallel().run(|| {
@@ -297,6 +364,7 @@ fn walk(
             let n_errors = n_errors.clone();
             let unreadable = unreadable.clone();
             let other_fs = other_fs.clone();
+            let root_failed = root_failed.clone();
             let cancel = opts.cancel.clone();
             Box::new(move |res| {
                 use ignore::WalkState;
@@ -314,6 +382,9 @@ fn walk(
                         // totals, so the one thing a scan must not do is
                         // report a smaller number without saying why.
                         if let Some(p) = err_path(&e) {
+                            if p == root {
+                                root_failed.store(true, Ordering::Relaxed);
+                            }
                             let mut v = unreadable.lock().unwrap();
                             if v.len() < MAX_UNREADABLE_EXAMPLES {
                                 v.push(p.to_path_buf());
@@ -401,6 +472,7 @@ fn walk(
         raw,
         n_errors: n_errors.load(std::sync::atomic::Ordering::Relaxed),
         unreadable: take(unreadable),
+        root_unreadable: root_failed.load(Ordering::Relaxed),
         other_filesystems,
     })
 }

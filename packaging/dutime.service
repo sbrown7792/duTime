@@ -10,7 +10,11 @@
 [Unit]
 Description=duTime — disk usage over time
 Documentation=https://github.com/sbrown7792/duTime
-After=network.target local-fs.target
+# remote-fs.target so a NAS in /etc/fstab is normally mounted before the first
+# scan. Ordering only: if the mount fails, duTime still starts, and refuses to
+# scan that root until it appears rather than recording it as emptied. A
+# `nofail` mount is not waited for at all, which is why that refusal exists.
+After=network.target local-fs.target remote-fs.target
 
 [Service]
 Type=notify

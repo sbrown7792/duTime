@@ -21,7 +21,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = include_str!("schema.sql");
 
@@ -151,6 +151,27 @@ impl Store {
                          CREATE INDEX size_event_by_scan
                              ON size_event(scan_id, path_id, d_bytes, d_blocks);",
                     )?;
+                }
+                // v2 -> v3: record which filesystem each scan was taken on.
+                // Nullable, so existing scans simply have no record, and
+                // ADD COLUMN on a nullable column rewrites nothing.
+                //
+                // Each column only if it is missing. SQLite has no
+                // `ADD COLUMN IF NOT EXISTS`, and a migration that fails on a
+                // column already being there turns any half-understood
+                // database into one that will not open.
+                if v < 3 {
+                    let have: std::collections::HashSet<String> = tx
+                        .prepare("SELECT name FROM pragma_table_info('scan')")?
+                        .query_map([], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    for (col, ty) in
+                        [("mount_point", "BLOB"), ("fstype", "TEXT"), ("mount_source", "TEXT")]
+                    {
+                        if !have.contains(col) {
+                            tx.execute_batch(&format!("ALTER TABLE scan ADD COLUMN {col} {ty};"))?;
+                        }
+                    }
                 }
                 if v < SCHEMA_VERSION {
                     tx.execute(

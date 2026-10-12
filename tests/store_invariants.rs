@@ -138,6 +138,7 @@ fn subtree_delta_equals_inclusive_difference() {
     let mut h = Harness::with_opts(CommitOptions {
         checkpoint_every_scans: 3,
         checkpoint_min_bytes: 1 << 20,
+        ..Default::default()
     });
     h.write("a/big.bin", 2 << 20);
     h.write("a/b/mid.bin", 1 << 20);
@@ -185,6 +186,7 @@ fn fast_path_agrees_with_naive_oracle() {
     let mut h = Harness::with_opts(CommitOptions {
         checkpoint_every_scans: 2,
         checkpoint_min_bytes: 0,
+        ..Default::default()
     });
     let mut truths = Vec::new();
 
@@ -224,6 +226,7 @@ fn threshold_crossing_deltas_cancel() {
     let mut h = Harness::with_opts(CommitOptions {
         checkpoint_every_scans: 1000,
         checkpoint_min_bytes: 0,
+        ..Default::default()
     });
     let threshold = 1 << 20;
 

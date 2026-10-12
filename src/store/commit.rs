@@ -27,11 +27,14 @@ pub struct CommitOptions {
     /// Only checkpoint entities at least this large; the long tail of tiny
     /// directories is cheap to replay and not worth the rows.
     pub checkpoint_min_bytes: i64,
+    /// Record the scan even if the root is no longer on the filesystem it was
+    /// last scanned on. See [`crate::scan::storage::compare`].
+    pub accept_mount_change: bool,
 }
 
 impl Default for CommitOptions {
     fn default() -> Self {
-        Self { checkpoint_every_scans: 288, checkpoint_min_bytes: 1 << 20 }
+        Self { checkpoint_every_scans: 288, checkpoint_min_bytes: 1 << 20, accept_mount_change: false }
     }
 }
 
@@ -59,6 +62,8 @@ pub fn commit_scan(
     duration_ms: i64,
     opts: &CommitOptions,
 ) -> Result<CommitStats> {
+    check_storage(store, root_id, root_path, stats, opts)?;
+
     let prev_scans = store.scan_count(root_id)?;
     let dict = LiveDict::load(store, root_id)?;
     let vfs = statvfs(root_path);
@@ -94,8 +99,8 @@ pub fn commit_scan(
     tx.execute(
         "INSERT INTO scan (root_id, started_at, ended_at, duration_ms, status, err,
                            n_dirs, n_files, n_entities, incl_bytes, incl_blocks,
-                           fs_total, fs_free, fs_avail)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                           fs_total, fs_free, fs_avail, mount_point, fstype, mount_source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             root_id,
             started_at,
@@ -111,6 +116,9 @@ pub fn commit_scan(
             vfs.map(|v| v.0),
             vfs.map(|v| v.1),
             vfs.map(|v| v.2),
+            stats.root_mount.as_ref().map(|m| m.mount_point.as_os_str().as_bytes().to_vec()),
+            stats.root_mount.as_ref().map(|m| m.fstype.clone()),
+            stats.root_mount.as_ref().map(|m| m.source.clone()),
         ],
     )?;
     let scan_id: ScanId = tx.last_insert_rowid();
@@ -300,6 +308,74 @@ pub fn commit_scan(
     tx.execute("UPDATE scan SET n_events = ?2 WHERE scan_id = ?1", params![scan_id, out.n_events])?;
     tx.commit()?;
     Ok(out)
+}
+
+/// Refuse to record a walk of the wrong storage.
+///
+/// The walker has already refused what it can tell on its own — an
+/// unreadable root, an fstab mount that is missing. What needs the database is
+/// a mount that fstab never knew about: the last recorded scan says which
+/// filesystem the root was on, and if it has since moved *up* the tree, the
+/// mount that held it is gone and this walk saw the bare directory beneath.
+/// Committing it would mark every file on the missing filesystem deleted, and
+/// the next scan after it comes back would mark them all new.
+fn check_storage(
+    store: &Store,
+    root_id: RootId,
+    root_path: &Path,
+    stats: &ScanStats,
+    opts: &CommitOptions,
+) -> Result<()> {
+    use crate::scan::storage::{Change, compare};
+    use rusqlite::OptionalExtension;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let Some(now) = &stats.root_mount else {
+        // No mount table to read — a container without /proc, say. Nothing
+        // to compare, and refusing would stop every scan.
+        return Ok(());
+    };
+    let prev: Option<(Vec<u8>, Option<String>, Option<String>)> = store
+        .conn
+        .query_row(
+            &format!(
+                "SELECT mount_point, fstype, mount_source FROM scan
+                 WHERE root_id = ?1 AND {} AND mount_point IS NOT NULL
+                 ORDER BY scan_id DESC LIMIT 1",
+                super::USABLE_SCAN
+            ),
+            [root_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    // The first scan, or the first since upgrading to a build that records
+    // this: there is nothing to compare against yet.
+    let Some((mp, fstype, source)) = prev else {
+        return Ok(());
+    };
+    let prev_mp = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&mp));
+    match compare(
+        root_path,
+        now,
+        &prev_mp,
+        fstype.as_deref().unwrap_or(""),
+        source.as_deref().unwrap_or(""),
+    ) {
+        Change::Same => Ok(()),
+        Change::Accepted(what) => {
+            tracing::warn!("the storage under a root changed: {what}; recording what is there now");
+            Ok(())
+        }
+        Change::Missing(e) if opts.accept_mount_change => {
+            tracing::warn!(
+                "recording anyway, because accept_mount_change is set for this root: {e}. Remove \
+                 the setting once this scan is in, or the next missing mount will be recorded as \
+                 everything deleted."
+            );
+            Ok(())
+        }
+        Change::Missing(e) => Err(e.into()),
+    }
 }
 
 /// `(total, free, available)` bytes for the filesystem holding `path`.

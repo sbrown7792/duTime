@@ -55,7 +55,7 @@ fn main() -> anyhow::Result<()> {
     let mut store = Store::open(&db)?;
     let canon = root.canonicalize()?;
     let root_id = store.ensure_root(&canon)?;
-    let opts = CommitOptions { checkpoint_every_scans: 24, checkpoint_min_bytes: 1 << 20 };
+    let opts = CommitOptions { checkpoint_every_scans: 24, checkpoint_min_bytes: 1 << 20, ..Default::default() };
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?

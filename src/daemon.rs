@@ -33,6 +33,23 @@ use std::time::{Duration, Instant};
 const OVERRUNS_BEFORE_BACKOFF: u32 = 3;
 /// Never back off beyond this multiple of the configured interval.
 const MAX_BACKOFF: u32 = 8;
+/// How soon to look again when a root's storage is missing.
+///
+/// A missing mount is expected to come back on its own — the usual cause is a
+/// NAS still mounting after a reboot — so waiting a whole interval would be
+/// wrong in exactly the common case: a weekly root that missed its startup
+/// scan would go a week without one. Looking costs one `opendir` and a read
+/// of the mount table, so once a minute is free.
+const STORAGE_RETRY_S: u64 = 60;
+
+/// How one scheduled scan ended, as far as the schedule cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Recorded,
+    Failed,
+    /// Refused because the root's storage was missing. Retried soon.
+    StorageMissing,
+}
 
 pub struct Scheduler {
     state: Arc<AppState>,
@@ -75,14 +92,31 @@ impl Scheduler {
             a.effective_interval_s = a.interval_s;
         });
 
+        if root.accept_mount_change {
+            tracing::warn!(
+                root = %root.path.display(),
+                "accept_mount_change is set: scans of this root are recorded even if its mount is \
+                 missing, which records everything on it as deleted. Remove the setting once the \
+                 change it was set for has been scanned."
+            );
+        }
+
+        let mut retry_soon = false;
         if self.cfg.scan_on_start {
-            self.scan_once(&root, &key, &running, &announced).await;
+            retry_soon = self.scan_once(&root, &key, &running, &announced).await
+                == Outcome::StorageMissing;
         }
 
         loop {
-            let wait = root.interval_s.max(1) * backoff as u64;
+            let scheduled = root.interval_s.max(1) * backoff as u64;
+            // Never longer than the schedule: a root scanned every 30 s is
+            // not slowed down by its storage going missing.
+            let wait = if retry_soon { scheduled.min(STORAGE_RETRY_S) } else { scheduled };
             self.state.note_activity(&key, |a| {
-                a.effective_interval_s = wait;
+                // The schedule, not the retry: the freshness check measures
+                // lateness against this, and a 60 s figure there would call
+                // every root late a few minutes into an outage.
+                a.effective_interval_s = scheduled;
                 a.next_due = Some(crate::cli::now() + wait as i64);
             });
             tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -106,7 +140,9 @@ impl Scheduler {
                 continue;
             }
 
-            if self.scan_once(&root, &key, &running, &announced).await {
+            let outcome = self.scan_once(&root, &key, &running, &announced).await;
+            retry_soon = outcome == Outcome::StorageMissing;
+            if outcome == Outcome::Recorded {
                 // Recover as soon as scans fit in the interval again.
                 overruns = 0;
                 self.state.note_activity(&key, |a| a.overruns = 0);
@@ -124,7 +160,7 @@ impl Scheduler {
         key: &Path,
         running: &Arc<AtomicBool>,
         announced: &Arc<Mutex<Option<Vec<PathBuf>>>>,
-    ) -> bool {
+    ) -> Outcome {
         running.store(true, Ordering::SeqCst);
         let began = crate::cli::now();
         let t0 = Instant::now();
@@ -135,17 +171,51 @@ impl Scheduler {
         let res = self.do_scan(root, announced).await;
         running.store(false, Ordering::SeqCst);
         let took = t0.elapsed().as_millis() as i64;
+        let before = self.state.activity_for(key).unwrap_or_default();
         match res {
             Ok(()) => {
+                if let Some(since) = before.storage_missing_since {
+                    tracing::info!(
+                        root = %root.path.display(),
+                        missing_for_s = crate::cli::now() - since,
+                        "the root's storage is back; scanning resumed"
+                    );
+                }
                 self.state.note_activity(key, |a| {
                     a.running_since = None;
                     a.last_walk_ms = Some(took);
                     a.last_error = None;
                     a.last_error_disk_full = false;
+                    a.storage_missing_since = None;
                     a.consecutive_failures = 0;
                     a.scans_completed += 1;
                 });
-                true
+                Outcome::Recorded
+            }
+            Err(e) if crate::scan::storage::is_storage_unavailable(&e) => {
+                let msg = format!("{e:#}");
+                // Said once, then once more when it changes, rather than
+                // every minute: a NAS down for a weekend would otherwise put
+                // thousands of identical lines in the journal, and the line
+                // that matters — when it started — would scroll away.
+                if before.last_error.as_deref() == Some(msg.as_str()) {
+                    tracing::debug!(root = %root.path.display(), "still not scanning: {msg}");
+                } else {
+                    tracing::warn!(
+                        root = %root.path.display(),
+                        "not scanning: {msg} Retrying every {STORAGE_RETRY_S} s."
+                    );
+                }
+                self.state.note_activity(key, |a| {
+                    a.running_since = None;
+                    // `last_walk_ms` is left alone: a refusal walks nothing,
+                    // and overwriting an 80-minute walk time with zero would
+                    // skew the lateness check once scans resume.
+                    a.last_error = Some(msg);
+                    a.last_error_disk_full = false;
+                    a.storage_missing_since.get_or_insert(began);
+                });
+                Outcome::StorageMissing
             }
             Err(e) => {
                 tracing::error!(root = %root.path.display(), "scan failed: {e:#}");
@@ -157,10 +227,11 @@ impl Scheduler {
                     a.last_walk_ms = Some(took);
                     a.last_error = Some(format!("{e:#}"));
                     a.last_error_disk_full = full;
+                    a.storage_missing_since = None;
                     a.scans_failed += 1;
                     a.consecutive_failures += 1;
                 });
-                false
+                Outcome::Failed
             }
         }
     }
@@ -177,6 +248,7 @@ impl Scheduler {
         opts.exclude_prefixes = root.exclude_paths.clone();
         opts.threads = self.cfg.threads;
         opts.cancel = Some(self.cancel.clone());
+        opts.accept_mount_change = root.accept_mount_change;
 
         let started_at = crate::cli::now();
         let t0 = Instant::now();
@@ -220,6 +292,7 @@ impl Scheduler {
         let cops = CommitOptions {
             checkpoint_every_scans: self.cfg.checkpoint_every_scans,
             checkpoint_min_bytes: self.cfg.checkpoint_min_bytes,
+            accept_mount_change: root.accept_mount_change,
         };
         // The commit that matters most is the one taken as the disk fills,
         // and that is the one with no room to be written. Spending the

@@ -301,11 +301,35 @@ async fn diagnostics(State(s): State<Arc<AppState>>, viewer: Viewer) -> ApiResul
                 |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0), r.get(2)?)),
             )?;
 
+            // Which filesystem the last recorded scan found the root on —
+            // the reference the next scan is checked against, so a refusal
+            // reading "it was on cifs at /media/NASmedia" can be checked here.
+            let storage: Option<Value> = store
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT mount_point, fstype, mount_source FROM scan
+                         WHERE root_id = ?1 AND {USABLE_SCAN} AND mount_point IS NOT NULL
+                         ORDER BY scan_id DESC LIMIT 1"
+                    ),
+                    [id],
+                    |r| {
+                        let mp: Vec<u8> = r.get(0)?;
+                        Ok(json!({
+                            "mount_point": String::from_utf8_lossy(&mp),
+                            "fstype": r.get::<_, Option<String>>(1)?,
+                            "source": r.get::<_, Option<String>>(2)?,
+                        }))
+                    },
+                )
+                .optional()?;
+
             let now = crate::cli::now();
             roots.push(json!({
                 "root_id": id,
                 "path": path_json(path),
                 "protected": s.is_protected(*id),
+                "storage": storage,
                 "schedule": act.as_ref().map(|a| json!({
                     "interval_s": a.interval_s,
                     "effective_interval_s": a.effective_interval_s,
@@ -323,6 +347,7 @@ async fn diagnostics(State(s): State<Arc<AppState>>, viewer: Viewer) -> ApiResul
                     "scans_completed": a.scans_completed,
                     "scans_failed": a.scans_failed,
                     "consecutive_failures": a.consecutive_failures,
+                    "storage_missing_since": a.storage_missing_since,
                     "last_attempt_at": a.last_started,
                     "last_attempt_ms": a.last_walk_ms,
                     "last_error": a.last_error,
@@ -703,6 +728,10 @@ fn freshness(now: i64, starts: &[i64], act: Option<&RootActivity>) -> Value {
         // "is this failing now" rather than "has it ever failed".
         "consecutive_failures": act.map(|a| a.consecutive_failures).unwrap_or(0),
         "last_error": act.and_then(|a| a.last_error.clone()),
+        // Scans refused because the root's mount is missing, since when.
+        // The page says "not mounted since 02:14" rather than counting a
+        // refusal a minute as a failure. See `scan::storage`.
+        "storage_missing_since": act.and_then(|a| a.storage_missing_since),
         "disk_full": act.is_some_and(|a| a.last_error_disk_full),
     })
 }

@@ -102,3 +102,38 @@ The history itself is rarely the casualty. A disk fills *across* the preceding
 scans, every one of which committed while there was still space, so what
 explains the fill is already recorded before anything fails. What the reserve
 protects is the ability to go and read it.
+
+## Not seeing something is not the same as it being gone
+
+Change-only storage records absence as deletion: a path the previous scan
+found and this one did not is marked gone. That is the right inference when
+the walk saw the whole tree, and a disastrous one when it did not. Measured
+with a mount that is not there yet — the ordinary case of a NAS at boot:
+
+| scan | storage | recorded |
+|---|---|---|
+| 1 | NAS mounted | 18.0 MiB, 7 new |
+| 2 | **not mounted** | **0 B, everything gone** |
+| 3 | mounted again | 18.0 MiB, everything *new* |
+
+Scan 3 is the expensive one. The files come back with new path identities,
+so every file's history before the gap is disconnected from its history
+after, and every window spanning the gap reports the whole volume as both
+deleted and created.
+
+A scan is therefore refused, not recorded, when the root's storage is
+missing (see `scan::storage`): the root cannot be read; `/etc/fstab` expects
+a mount at or above it that is not there; its mount point has moved up the
+tree since the last recorded scan; or the filesystem changed during the walk.
+Each scan row records the mount it was taken on — `mount_point`, `fstype`,
+`mount_source`, schema v3 — which is what the next scan compares against.
+
+The direction matters. A mount point moving *up* means the mount holding the
+root is gone and the walk saw the bare directory beneath it. Moving *down*
+means something was mounted over the root, whose contents really did change,
+so that is recorded. Mount ids are deliberately not compared across scans: a
+healthy NAS gets a new one every time it mounts.
+
+The same inference is still made one level down: a *subdirectory* that cannot
+be read is recorded as emptied and marked `partial`. Carrying its last known
+contents forward instead is the natural next step.

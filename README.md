@@ -35,6 +35,7 @@ existed.*
 - [Troubleshooting](#troubleshooting)
   - [The diagnostics page](#the-diagnostics-page) — scans in flight, schedules, failures
   - [The dashboard says the numbers have stopped moving](#the-dashboard-says-the-numbers-have-stopped-moving) — staleness, and what a full disk does
+  - [A root on a NAS or removable disk](#a-root-on-a-nas-or-removable-disk) — why a missing mount is not scanned
   - [The service is running but the page just spins](#the-service-is-running-but-the-page-just-spins)
   - [A very large root is slow to open](#a-very-large-root-is-slow-to-open)
   - [A scan is running and the UI feels slow](#a-scan-is-running-and-the-ui-feels-slow)
@@ -522,6 +523,49 @@ scan commits normally. The diagnostics page carries a **Database filesystem**
 tile showing the headroom and whether the reserve is still held — which is not
 the same question as any tracked root's free space, since the database can
 live on a filesystem duTime does not track at all.
+
+### A root on a NAS or removable disk
+
+duTime records what it sees, and a file it saw last time and cannot see now
+is recorded as deleted. That is exactly wrong when the walk simply cannot see
+the files: a NAS that mounts a minute after the service starts, at boot, is
+scanned as the empty directory underneath it. Every file is then recorded as
+deleted, and when the mount arrives every file is recorded as new — under a
+new identity, so each one's history is cut in two.
+
+So a root is **not scanned while its storage is missing**, and the scan is
+refused rather than recorded. Four checks, each catching something the others
+cannot:
+
+- **The root cannot be read.** An unreadable root walks as an empty one.
+- **`/etc/fstab` says a filesystem belongs at the root, or above it, and it
+  is not mounted.** Needs no history, so it protects even the first scan.
+- **The root has moved *up* the mount tree since the last recorded scan** —
+  it was on `cifs //nas/media at /media/NASmedia` and is now on `ext4 at /`.
+  Catches mounts fstab does not know about: systemd `.mount` units, autofs
+  maps, mounts made by hand.
+- **The root's filesystem changed during the walk**, so its results mix two
+  trees.
+
+A refused root is retried every minute rather than every interval, so the
+boot race resolves itself as soon as the mount appears. The Overview says
+*"Not scanning since …: this root's storage is missing"* with the specific
+reason, the diagnostics page shows which filesystem each root was last
+scanned on, and the journal gets one line when it starts and one when it
+ends — not one a minute. The system unit is also ordered after
+`remote-fs.target`, so an ordinary network mount is usually there before the
+first scan anyway (a `nofail` mount is not waited for, which is why the
+checks above exist).
+
+Moving a root *down* — mounting something over it — is recorded normally,
+since its contents genuinely changed. So is a healthy NAS coming back under a
+new mount id or a different source spelling.
+
+**If you remove a mount for good** and keep tracking the directory beneath,
+duTime will keep refusing it. Record the change once with
+`accept_mount_change = true` on that `[[root]]` (or `dutime scan
+--accept-mount-change <path>`), then remove the setting: left on, the next
+missing mount is recorded as everything deleted.
 
 ### The service is running but the page just spins
 

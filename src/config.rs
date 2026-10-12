@@ -79,6 +79,14 @@ pub struct RootConfig {
     /// volume, whose *filenames* are the sensitive part, needs the token.
     /// An unauthenticated caller is not told this root exists.
     pub protected: bool,
+    /// Record scans even when this root is not on the filesystem it was on
+    /// before, or not on the one `/etc/fstab` says should be mounted there.
+    ///
+    /// Off, because a missing mount otherwise records every file on it as
+    /// deleted. Turn it on only when the change is permanent — a mount removed
+    /// for good, its data moved into the directory beneath — and off again
+    /// once one scan is in: left on, the next missing mount is a wipe.
+    pub accept_mount_change: bool,
 }
 
 impl Default for RootConfig {
@@ -91,6 +99,7 @@ impl Default for RootConfig {
             exclude: default_excludes(),
             exclude_paths: default_exclude_paths(),
             protected: false,
+            accept_mount_change: false,
         }
     }
 }
@@ -297,6 +306,13 @@ exclude_paths = ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/snap"]
 # A big, slow, rarely-changing drive wants a coarser threshold: tracking every
 # 1 MiB file on a media volume is a lot of rows about things that never move.
 # track_file_min_bytes = 104857600
+#
+# A root on a mount -- a NAS, a USB disk -- is not scanned while the mount is
+# missing: walking the empty directory underneath would record every file on
+# it as deleted. duTime checks /etc/fstab and which filesystem the last scan
+# found, and retries every minute until the mount is back. If you remove a
+# mount for good and keep tracking the directory, set this for one scan:
+# accept_mount_change = true
 "##
         .to_string()
     }

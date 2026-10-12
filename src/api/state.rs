@@ -67,6 +67,14 @@ pub struct RootActivity {
     pub last_error_disk_full: bool,
     pub scans_completed: u64,
     pub scans_failed: u64,
+    /// Since when scans have been refused because the root's storage is
+    /// missing — a NAS not yet mounted, an unreadable root.
+    ///
+    /// Kept apart from the failure counters on purpose. These refusals are
+    /// retried every minute, so counting them as failures would have a
+    /// weekend NAS outage report 2,880 failed scans; "not mounted since
+    /// Saturday 02:14" is the useful form.
+    pub storage_missing_since: Option<i64>,
     /// Failures since the last success, as opposed to the lifetime total.
     ///
     /// The distinction matters to anything that asks "is this broken *now*":
