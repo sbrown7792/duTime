@@ -632,6 +632,7 @@ fn cmd_doctor(db_path: &Path, cfg: &crate::config::Config, network: bool) -> Res
         build_mtime().unwrap_or_else(|| "unknown".into())
     );
     println!("{:<28} {}", "database", db_path.display());
+    problems += doctor_units();
     if network {
         problems += doctor_network(cfg)?;
     }
@@ -1065,6 +1066,72 @@ fn host_addresses() -> Vec<(String, String)> {
 
 
 
+/// Is the installed service actually running?
+///
+/// The database checks pass just as happily when the service has been dying
+/// at startup for a week, so without this `doctor` says "no problems found"
+/// about a unit in a restart loop. A unit that is merely stopped is reported
+/// but is not a problem: that is what `systemctl stop` is for.
+fn doctor_units() -> usize {
+    let mut problems = 0;
+    for scope in ["--system", "--user"] {
+        let Ok(out) = std::process::Command::new("systemctl")
+            .args([scope, "show", "dutime.service"])
+            .args(["-p", "LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts"])
+            .output()
+        else {
+            return problems;
+        };
+        let show = String::from_utf8_lossy(&out.stdout);
+        if unit_prop(&show, "LoadState") != "loaded" {
+            continue;
+        }
+        println!(
+            "{:<28} {} ({}), {} unit",
+            "service state",
+            unit_prop(&show, "ActiveState"),
+            unit_prop(&show, "SubState"),
+            &scope[2..]
+        );
+        if let Some(why) = unit_failure(&show) {
+            problems += 1;
+            let journal = if scope == "--user" { "journalctl --user" } else { "sudo journalctl" };
+            println!(
+                "\nPROBLEM  the {} dutime.service is not staying up: {why}.\n\
+                 \x20 see    {journal} -u dutime -n 50\n",
+                &scope[2..]
+            );
+        }
+    }
+    problems
+}
+
+/// One value from `systemctl show` output, or "" if absent.
+fn unit_prop<'a>(show: &'a str, key: &str) -> &'a str {
+    show.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+        .unwrap_or("")
+        .trim()
+}
+
+/// Why a unit counts as failing, given its `systemctl show` output.
+///
+/// `Restart=on-failure` means a service that cannot start is almost never in
+/// the `failed` state: it sits in `activating` between attempts.
+fn unit_failure(show: &str) -> Option<String> {
+    let restarts = unit_prop(show, "NRestarts");
+    let looping = unit_prop(show, "ActiveState") == "activating"
+        && (unit_prop(show, "SubState") == "auto-restart" || !matches!(restarts, "" | "0"));
+    if !looping && unit_prop(show, "ActiveState") != "failed" {
+        return None;
+    }
+    Some(format!(
+        "result {}, exit status {}, {restarts} restart(s)",
+        unit_prop(show, "Result"),
+        unit_prop(show, "ExecMainStatus")
+    ))
+}
+
 /// Can a browser actually reach us?
 ///
 /// This section exists because of a specific, humiliating failure mode that
@@ -1452,5 +1519,34 @@ mod install_tests {
             SYSTEM_UNIT.contains("IPAddressAllow=localhost\nIPAddressDeny=any"),
             "the unit's IP filter lines moved; apply_listen is now a no-op"
         );
+    }
+
+    /// These need privilege or a user namespace. On Ubuntu 24.04 the first
+    /// stops the user service starting and the second stops it reading `/`.
+    #[test]
+    fn the_user_unit_has_no_directive_a_user_manager_cannot_apply() {
+        for l in USER_UNIT.lines().map(str::trim) {
+            for bad in ["Protect", "Private", "CapabilityBoundingSet", "AmbientCapabilities"] {
+                assert!(!l.starts_with(bad), "user unit sets {l}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_loop_is_a_failure_and_a_stopped_unit_is_not() {
+        let show = |active: &str, sub: &str, restarts: u32| {
+            unit_failure(&format!(
+                "Result=exit-code\nNRestarts={restarts}\nExecMainStatus=218\n\
+                 LoadState=loaded\nActiveState={active}\nSubState={sub}\n"
+            ))
+        };
+        assert!(show("activating", "auto-restart", 0).unwrap().contains("218"));
+        assert!(show("activating", "start", 3).is_some());
+        assert!(show("failed", "failed", 5).is_some());
+        // A first start still in progress, a healthy unit that once
+        // restarted, and one the operator stopped.
+        assert!(show("activating", "start", 0).is_none());
+        assert!(show("active", "running", 2).is_none());
+        assert!(show("inactive", "dead", 0).is_none());
     }
 }

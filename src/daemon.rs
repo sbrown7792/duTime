@@ -757,8 +757,9 @@ fn permission_advice_for(root_fstype: Option<&str>, root: Option<&std::path::Pat
         ),
         Some(fs) => format!(
             "this root is on {fs} (a local filesystem), so CAP_DAC_READ_SEARCH does grant \
-             read and traverse on everything. Check it with: systemctl show dutime -p \
-             AmbientCapabilities — an empty value means the --user unit, which has none."
+             read and traverse on everything. The --user unit never has it; `sudo dutime \
+             install --system` sets up one that does. To check a system install: \
+             systemctl show dutime -p AmbientCapabilities"
         ),
         None => "could not determine this root's filesystem type, so cannot say whether \
              CAP_DAC_READ_SEARCH would help (it does on local filesystems, and does nothing \

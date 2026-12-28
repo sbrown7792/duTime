@@ -16,10 +16,15 @@ ExecStart=%h/.local/bin/dutime serve --config %h/.config/dutime/config.toml
 Restart=on-failure
 RestartSec=10s
 
+# Only directives an unprivileged user manager can apply without a namespace.
+# Do not copy the Protect*/Private* lines over from the system unit; on
+# Ubuntu 24.04 they break this one in two different ways:
+#   ProtectKernelModules= drops a capability from the bounding set, which a
+#     user manager may not do: the service dies with 218/CAPABILITIES.
+#   PrivateTmp=, ProtectKernelTunables= need a user namespace, which Ubuntu
+#     confines under an AppArmor profile that denies reading /. The service
+#     starts, answers HTTP, and never manages to scan that root.
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes

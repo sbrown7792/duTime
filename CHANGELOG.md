@@ -11,6 +11,66 @@ That is what answers "is the thing running on that server the thing I just
 built?", which a semver cannot, since it is identical across every build
 between releases.
 
+## 0.5.16 — 2026-12-28
+
+- **`dutime install --user` works on Ubuntu 24.04.** The unit it wrote set
+  three sandbox directives that a user manager cannot safely apply there.
+  `ProtectKernelModules` stopped the service starting at all, with
+  `218/CAPABILITIES`. `PrivateTmp` and `ProtectKernelTunables` put it in a
+  user namespace, whose AppArmor profile denies reading `/`: a service
+  tracking `/` started, answered HTTP, and never recorded a scan. All three
+  are gone from the user unit; the system unit is unchanged.
+
+  To pick this up, run `dutime install --user` again with the new binary,
+  then `systemctl --user daemon-reload` and `systemctl --user restart
+  dutime`. The existing config is kept. A drop-in that turned those
+  directives off is no longer needed.
+
+- **`dutime doctor` reports a service that is not staying up.** It checked
+  the database and the network but not the unit, so it said "no problems
+  found" about a service in a restart loop. It now prints the service state,
+  and counts a failed or looping unit as a problem. A stopped one is not.
+
+- The advice printed after a partial scan no longer sends `--user` installs
+  to a `systemctl` command that queries the system manager.
+
+## 0.5.15 — 2026-10-12
+
+- **A root whose storage is missing is refused, not recorded as emptied.** A
+  NAS that mounted a minute after the service started was scanned as the
+  empty directory underneath it: everything deleted, then everything new
+  under fresh ids, which cut each file's history in two. A scan is now
+  refused when the root cannot be read, when `/etc/fstab` expects a mount
+  that is not there, when the root's mount point has moved up since the last
+  scan, or when an automount did not mount. The daemon retries every minute,
+  and the Overview says "not scanning since …" with the reason.
+
+  For a mount removed for good, `accept_mount_change` on the root, or
+  `--accept-mount-change` on `dutime scan`, records the change once. An
+  unreadable *subdirectory* is still recorded as emptied, with the scan
+  marked partial.
+
+- **`dutime repair-gap` repairs a history where that already happened.** It
+  rejoins the files either side of the gap and checks the result against
+  every recorded total before committing. Without `--apply` it only reports.
+
+- `dutime scans` marks scans that are not ok.
+
+## 0.5.14 — 2026-09-20
+
+- **duTime survives a completely full disk.** With zero bytes free, SQLite
+  cannot open a database even to read it, so anything started during the
+  incident failed. duTime now holds 8 MiB in `dutime.db.ballast` beside the
+  database, and frees it on the first open or commit that fails for want of
+  space. It is taken again only once there is room for it twice over.
+
+- **The Overview says when the numbers have stopped moving:** when the newest
+  scan is older than the root's schedule allows, when scans are failing, or
+  when the filesystem under the database is out of room.
+
+- The diagnostics page and `dutime doctor` report free space where the
+  database lives.
+
 ## 0.5.13 — 2026-09-19
 
 - **A restart no longer waits for a scan, and no longer interrupts a commit.**
